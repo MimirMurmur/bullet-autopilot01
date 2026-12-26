@@ -277,7 +277,7 @@ document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&(device|
 
 $('connect').onclick=async()=>{
   if(device) return disconnect('Disconnected.');
-  if(useSerial&&navigator.serial) return connectSerial();
+  if(useSerial&&navigator.serial&&!phone) return connectSerial();
   if(!navigator.usb){ $('status').textContent=phone?'No USB access here. On a phone, the app must be opened in Chrome from its https web address, not as a downloaded file.':'This browser cannot use USB. Open this file in Chrome or Edge on the laptop.'; return; }
   begin();
   let d; try{ d=await navigator.usb.requestDevice({filters:[{vendorId:0x0483,productId:0xa4cd}]}); }
@@ -292,8 +292,9 @@ $('connect').onclick=async()=>{
     (async()=>{ while(device===d){ const r=await d.transferIn(inn.endpointNumber,64); if(r.status==='stall') await d.clearHalt('in',inn.endpointNumber); else if(r.data) receive(r.data); } })()
       .catch(e=>{ if(device===d) disconnect('Connection lost ('+e.message+').'); });
   }catch(e){ try{await d.close();}catch{}
+    const layout=d.configuration?d.configuration.interfaces.map(i=>i.interfaceNumber+':'+i.alternates[0].interfaceClass).join(' '):'unknown';
+    if(/claim/i.test(e.message)&&phone){ $('status').textContent='Android is holding the roaster’s USB connection, and Chrome on this phone cannot take it over. Close other tabs with this app and replug once; if it still fails, use a laptop. (USB layout '+layout+')'; return; }
     if(/claim/i.test(e.message)&&navigator.serial){ setLink(true); $('status').textContent='The system is holding the USB connection. Tap Connect roaster again to use the serial route instead.'; return; }
-    if(/claim/i.test(e.message)&&phone){ $('status').textContent='Android is holding the USB connection, and this Chrome has no serial route. Update Chrome to version 148 or newer and try again.'; return; }
     $('status').textContent='Found the roaster but could not open it. Fully quit RoasTime (and Artisan), replug the cable and try again. ('+e.message+')'; }
 };
 async function connectSerial(){
