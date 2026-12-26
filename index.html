@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bullet Autopilot</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1d2420;--dim:#5d6862;--line:#d9ded9;--accent:#0b6b4f;--hot:#b3261e;--plan:#7a8780}
+@media (prefers-color-scheme:dark){:root{--bg:#141816;--card:#1d2320;--ink:#e9eeea;--dim:#a0aca5;--line:#343d38;--accent:#5cc9a0;--hot:#ff8a80;--plan:#8d9a93}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:16px}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+h1{font-size:20px;margin:0}h2{font-size:16px;margin:0 0 8px}
+#status{color:var(--dim);flex:1;min-width:180px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:8px 12px;min-height:42px}
+button{cursor:pointer}button:disabled{opacity:.45;cursor:default}
+button.on{background:var(--accent);border-color:var(--accent);color:var(--card);font-weight:600}
+#heatoff{border:2px solid var(--hot);color:var(--hot);font-weight:700}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.read{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:12px}
+.read b{display:block;font-size:26px;font-variant-numeric:tabular-nums;line-height:1.2}.read span{color:var(--dim);font-size:14px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#alarm{background:var(--hot);color:var(--card);border-radius:10px;padding:14px;margin-bottom:12px;font-weight:600;display:flex;gap:12px;align-items:center;justify-content:space-between}
+#alarm button{background:var(--card);color:var(--ink)}
+[hidden]{display:none!important}
+canvas{width:100%;height:320px;display:block}
+#hint{margin:10px 0 0;color:var(--dim)}
+label{display:inline-flex;flex-direction:column;font-size:14px;color:var(--dim)}
+label input{width:92px;color:var(--ink)}
+table{border-collapse:collapse;margin:12px 0}th{font-size:14px;color:var(--dim);text-align:left;font-weight:500}td{padding:3px 8px 3px 0}td input{width:88px}
+@media (max-width:480px){#controls{position:sticky;top:0;z-index:1}td input{width:52px;padding:8px 6px}td{padding-right:4px}td button{padding:8px 6px}}
+#log{margin:0;padding-left:18px;max-height:170px;overflow:auto;font-size:14px}
+#planmsg{color:var(--hot)}
+</style>
+</head>
+<body><main>
+<header><h1>Bullet Autopilot</h1><span id="status" role="status">Not connected</span>
+<button id="connect">Connect roaster</button><button id="practice">Practice roast</button></header>
+<div id="alarm" role="alert" hidden><span id="alarmtext"></span><button id="ack">Silence</button></div>
+<section><div class="read">
+<div><span>Roast time</span><b id="r-t">–</b></div><div><span>Bean temp</span><b id="r-bean">–</b></div>
+<div><span>Rise per min</span><b id="r-ror">–</b></div><div><span>Bean probe</span><b id="r-probe">–</b></div>
+<div><span>After crack</span><b id="r-dev">–</b></div><div><span>Power</span><b id="r-p">–</b></div><div><span>Fan</span><b id="r-f">–</b></div><div><span>Drum</span><b id="r-d">–</b></div></div></section>
+<section id="controls"><div class="row" id="modes">
+<button data-mode="watch" aria-pressed="true">Watch</button><button data-mode="suggest" aria-pressed="false">Suggest</button><button data-mode="auto" aria-pressed="false">Automatic</button>
+<button id="crack" disabled>First crack</button><button id="apply" hidden></button><span style="flex:1"></span><button id="heatoff" disabled>Heat off</button></div>
+<p id="hint"></p></section>
+<section><canvas id="chart" role="img" aria-label="Bean temperature against the plan, with power level below"></canvas>
+<div class="row" style="margin-top:10px"><button id="save" disabled>Save roast (CSV)</button><button id="useplan" disabled>Use this roast as the plan</button></div></section>
+<section><h2>Roast plan</h2>
+<p style="margin:0 0 10px;color:var(--dim)">The starting plan is only an example. Replace it with your own numbers, or record a roast you liked in Watch and use that.</p>
+<div class="row" id="planfields"></div>
+<table><thead><tr><th>Time (m:ss)</th><th>Bean °C</th><th>Power*</th><th>Fan</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<p style="margin:0 0 10px;color:var(--dim);font-size:14px">*Optional. The drop alarm sounds at the drop temperature or this many seconds after you press First crack, whichever comes first. For power, fill in every row or leave them all blank. A recorded roast fills it in, which makes repeats closer.</p>
+<div class="row"><button id="addrow">Add a row</button><button id="saveplan">Save plan</button><span id="planmsg" role="status"></span></div></section>
+<section><h2>What happened</h2><ol id="log"></ol></section>
+</main>
+
+<script id="core">
+'use strict';
+// ---- R2 USB protocol. Values checked against Artisan's R2 driver, which is used on real machines.
+const ROASTING=6, STATES={0:'Off',2:'Preheating',3:'Stabilising',4:'Ready to charge',6:'Roasting',7:'Cooling down',8:'Cooling',9:'Shutting down',11:'Starting up'};
+const OPCODE={p:0x34,f:0x31,d:0x32}, NAMES={p:'power',f:'fan',d:'drum'};
+function checksum(cmd){ // each 32-bit word is shifted only 16 times; the full CRC-32 gives a different answer
+  let c=0xffffffff;
+  for(const w of [((cmd[0]<<24)|(cmd[1]<<16)|(cmd[2]<<8)|cmd[3])>>>0,0]){
+    c=(c^w)>>>0;
+    for(let i=0;i<16;i++) c=((c<<1)^(c&0x80000000?0x04c11db7:0))>>>0;
+  }
+  return c;
+}
+function stepPacket(key,up){
+  const cmd=[OPCODE[key],up?1:2,0xaa,0xaa], c=checksum(cmd);
+  return new Uint8Array([...cmd,c&255,c>>>8&255,c>>>16&255,c>>>24]);
+}
+function parseFrame(v){
+  if(v.byteLength!==64) return null;
+  const type=v.getUint8(0);
+  if(type===0xa0) return {bean:v.getFloat32(4,true),probe:v.getFloat32(16,true),clock:v.getUint8(46)*60+v.getUint8(48),
+    p:v.getUint8(50),f:v.getUint8(51),d:v.getUint8(53),state:v.getUint8(59)};
+  if(type===0xa1) return {errors:v.getUint8(4)};
+  return null;
+}
+// ---- Plan
+const EXAMPLE={p:8,f:2,d:9,pmax:9,drop:211,dev:90,rows:[{t:90,temp:110,f:2},{t:180,temp:137,f:3},{t:270,temp:161,f:3},{t:360,temp:180,f:4},{t:480,temp:200,f:4},{t:570,temp:211,f:5}]};
+const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+function planProblem(p){
+  const int=(v,a,b)=>Number.isInteger(v)&&v>=a&&v<=b;
+  if(!int(p.pmax,1,14)) return 'Highest power must be 1 to 14.';
+  if(!int(p.p,0,p.pmax)) return 'Starting power must be between 0 and the highest power.';
+  if(!int(p.f,1,12)) return 'Starting fan must be 1 to 12.';
+  if(!int(p.d,1,9)) return 'Drum must be 1 to 9.';
+  if(!(p.drop>=150&&p.drop<=235)) return 'Drop temperature must be 150 to 235 °C.';
+  if(p.dev!==undefined&&!int(p.dev,20,600)) return 'Seconds after first crack must be blank, or 20 to 600.';
+  if(!Array.isArray(p.rows)||p.rows.length<2) return 'The plan needs at least two rows.';
+  for(let i=0;i<p.rows.length;i++){
+    const r=p.rows[i],q=p.rows[i-1];
+    if(!Number.isFinite(r.t)||r.t<30||r.t>1500) return `Row ${i+1}: time must be 0:30 to 25:00.`;
+    if(!(r.temp>=60&&r.temp<=235)) return `Row ${i+1}: temperature must be 60 to 235 °C.`;
+    if(r.p!==undefined&&!int(r.p,0,p.pmax)) return `Row ${i+1}: power must be blank, or 0 to the highest power.`;
+    if(!int(r.f,1,12)) return `Row ${i+1}: fan must be 1 to 12.`;
+    if(q&&(r.t<=q.t||r.temp<=q.temp)) return `Row ${i+1}: time and temperature must both be higher than the row above.`;
+  }
+  return '';
+}
+function target(plan,t){ // before the first and after the last row, the nearest slope continues
+  const r=plan.rows; let i=1; while(i<r.length-1&&t>r[i].t) i++;
+  const a=r[i-1],b=r[i]; return a.temp+(b.temp-a.temp)*(t-a.t)/(b.t-a.t);
+}
+function planPower(plan,t){ // 0 where the plan gives no power, so only the roast's own average counts
+  if(plan.rows.some(r=>r.p===undefined)) return 0;
+  let p=plan.p; for(const r of plan.rows) if(t>=r.t) p=r.p; return p;
+}
+// ---- Pilot: watches frames and decides. It only sends in Automatic, or after Apply / Heat off is pressed.
+const CLOSE_IN=60, DECIDE_EVERY=15, BASE=180, GAIN=.3, CONFIRM_MS=3000, STALE_MS=4000;
+class Pilot{
+  constructor(plan,send,notify){Object.assign(this,{plan,send,notify,mode:'watch',once:false,pending:null,goal:null,now:null,curve:[],suggestion:null,dropped:false,offset:0,bad:0,lastDecision:-99,lastFrameAt:null});}
+  get roasting(){return !!this.now&&this.now.state===ROASTING;}
+  get t(){return this.now?this.now.clock-this.offset:0;}
+  ror(){ // °C per minute, straight-line fit over the last 25 s
+    const c=this.curve,end=c.length&&c[c.length-1].t,s=c.filter(x=>x.t>=end-25);
+    if(s.length<5||end-s[0].t<12) return null;
+    const mt=s.reduce((a,x)=>a+x.t,0)/s.length,mb=s.reduce((a,x)=>a+x.bean,0)/s.length;
+    return 60*s.reduce((a,x)=>a+(x.t-mt)*(x.bean-mb),0)/s.reduce((a,x)=>a+(x.t-mt)**2,0);
+  }
+  setMode(m){ // returns a reason if refused
+    if(m==='auto'){
+      if(this.roasting&&this.dropped) return 'The drop temperature has been reached. Automatic starts again with the next roast.';
+      if(this.roasting&&this.t>this.plan.rows[0].t+60&&Math.abs(this.now.bean-target(this.plan,this.t))>15) return 'The beans are more than 15 °C away from the plan, so Automatic would not be safe to start now.';
+      this.goal=this.now&&{p:this.now.p,f:this.now.f,d:this.now.d}; this.once=false;
+    }else if(!this.once) this.pending=null;
+    this.mode=m; this.suggestion=null; this.lastDecision=-99;
+    return '';
+  }
+  heatOff(){ this.mode='watch'; this.suggestion=null; this.pending=null;
+    if(this.now){this.goal={p:0,f:this.now.f,d:this.now.d}; this.once=true; this.act(performance.now());} }
+  markCrack(){ if(this.roasting&&this.crackAt===null){ this.crackAt=this.t; this.notify('log','First crack.'); } }
+  apply(){ if(this.suggestion&&this.now){this.goal={p:this.suggestion.p,f:this.suggestion.f,d:this.now.d}; this.once=true; this.suggestion=null; this.act(performance.now());} }
+  trip(why){ // something is wrong while Automatic is on: remove heat and hand back control
+    if(this.mode!=='auto') return;
+    this.heatOff(); this.notify('alarm',why+' Automatic is off and power is being turned to 0. Check the roaster now.');
+  }
+  handBack(why){ this.mode='watch'; this.once=false; this.pending=null; this.goal=null; this.notify('alarm',why); }
+  onFrame(f,ms){
+    if('errors' in f){ if(f.errors&&!this.hadError) {this.notify('log','The roaster is reporting an error. Check its display.'); this.trip('The roaster reports an error.');} this.hadError=!!f.errors; return; }
+    this.lastFrameAt=ms;
+    if(![f.bean,f.probe].every(x=>Number.isFinite(x)&&x>-20&&x<400)){ // settings are still readable, so keep turning the heat down
+      if(++this.bad>=3) this.trip('The temperature readings make no sense.');
+      if(this.now&&this.once){ this.now={...this.now,p:f.p,f:f.f,d:f.d,state:f.state}; this.confirm(f,ms); this.act(ms); }
+      return; }
+    this.bad=0;
+    const was=this.now; this.now=f;
+    if(f.state===ROASTING&&(!was||was.state!==ROASTING)){
+      this.offset=was?f.clock:0; // connected mid-roast: trust the roaster's own clock
+      this.curve=[]; this.dropped=false; this.heatCutAt=Infinity; this.crackAt=null; this.lastDecision=-99; this.pending=null; this.once=false;
+      this.goal={p:f.p,f:f.f,d:f.d};
+      this.starting=!!was; this.notify('log','Roast started.');
+    }else if(f.state!==ROASTING){
+      if(was&&was.state===ROASTING){ this.once=false; this.pending=null; this.suggestion=null; this.mode='watch'; this.notify('log','Roast ended. Back to Watch.'); this.notify('ended'); }
+      return;
+    }
+    if(f.clock<this.offset) this.offset=0; // the roaster reset its timer just after the state changed
+    const last=this.curve[this.curve.length-1];
+    if(!last||this.t>last.t) this.curve.push({t:this.t,bean:f.bean,probe:f.probe,p:f.p,f:f.f,d:f.d});
+    this.confirm(f,ms); this.check(f); this.decide(f); this.act(ms);
+  }
+  confirm(f,ms){
+    const q=this.pending;
+    if(q&&f[q.key]===q.to) this.pending=null;
+    else if(q&&ms-q.at>CONFIRM_MS) return this.handBack('The roaster did not follow a '+NAMES[q.key]+' command. You have control: set the roaster by hand.');
+    if(!this.sending||!this.expect) {this.expect={p:f.p,f:f.f,d:f.d}; return;}
+    for(const k of ['p','f','d']) if(f[k]!==this.expect[k]&&!(q&&q.key===k&&(f[k]===q.to||f[k]===q.from)))
+      {this.expect={p:f.p,f:f.f,d:f.d}; return this.handBack('Someone changed the '+NAMES[k]+' on the roaster. You have control.');}
+    this.expect={p:f.p,f:f.f,d:f.d};
+  }
+  get sending(){return this.mode==='auto'||this.once;}
+  check(f){
+    const timeUp=this.crackAt!==null&&this.plan.dev&&this.t-this.crackAt>=this.plan.dev;
+    if((f.bean>=this.plan.drop||timeUp)&&!this.dropped){
+      this.dropped=true; this.suggestion=null;
+      if(this.mode==='auto'){ this.goal={...this.goal,p:0}; this.heatCutAt=this.t; }
+      this.notify('alarm',(timeUp?'Time after first crack is up.':'Drop temperature reached.')+' Drop the beans now. If you see heavy smoke or flames, do not drop them into the cooling tray: its air feeds a fire.');
+    }
+    if(this.mode!=='auto'||this.dropped) return;
+    const rows=this.plan.rows;
+    if(f.probe>=240) this.trip('The bean probe reads '+Math.round(f.probe)+' °C.');
+    else if(this.t>rows[rows.length-1].t+120) this.trip('The roast is running two minutes past the plan.');
+    else if(this.t>rows[0].t+90&&Math.abs(f.bean-target(this.plan,this.t))>25) this.trip('The beans are more than 25 °C away from the plan.');
+  }
+  decide(f){
+    const plan=this.plan,t=this.t;
+    if(this.mode==='watch'||this.dropped||this.once) return;
+    if(this.starting){ if(t<3) return; this.starting=false;
+      if(t<30) return this.want({p:plan.p,f:plan.f,d:plan.d}); }
+    if(t<plan.rows[0].t-20||t-this.lastDecision<DECIDE_EVERY) return;
+    const ror=this.ror(); if(ror===null) return;
+    this.lastDecision=t;
+    // how far off the plan are we: its rise over the same 25 s against ours, plus what it takes to close the gap in a minute
+    const gap=(target(plan,t)-target(plan,t-25))/25*60-ror+(target(plan,t)-f.bean)/CLOSE_IN*60;
+    // aim around the plan's own power, shifted by how this roast has differed from it; without one, around the average power of the last 3 minutes: heat takes about a minute to reach the beans
+    const recent=this.curve.filter(q=>q.t>t-BASE), base=planPower(plan,t)+recent.reduce((a,q)=>a+q.p-planPower(plan,q.t),0)/recent.length;
+    const aim=base+GAIN*gap-f.p;
+    const late=this.crackAt!==null||f.bean>=plan.drop-15; // from about first crack on, heat may only go down
+    const step=Math.abs(aim)<.75||(late&&aim>0)?0:Math.sign(aim);
+    let fan=plan.f; for(const r of plan.rows) if(t>=r.t) fan=r.f;
+    this.want({p:Math.max(1,Math.min(plan.pmax,f.p+step)),f:fan,d:f.d});
+  }
+  want(g){
+    if(this.mode==='auto'){ this.goal=g; this.suggestion=null; }
+    else { const f=this.now; this.suggestion=(g.p!==f.p||g.f!==f.f)?{p:g.p,f:g.f}:null; }
+  }
+  act(ms){ // one step at a time, each confirmed by the roaster before the next
+    if(!this.sending||this.pending||!this.goal||!this.now) return;
+    for(const k of ['p','f','d']){ const from=this.now[k],diff=this.goal[k]-from;
+      if(diff){ const to=from+Math.sign(diff); this.pending={key:k,from,to,at:ms}; this.notify('log',`Set ${NAMES[k]} ${from} → ${to}`); this.send(stepPacket(k,diff>0)); return; } }
+    this.once=false;
+  }
+  tick(ms){ if(this.lastFrameAt!==null&&ms-this.lastFrameAt>STALE_MS&&!this.stale){ this.stale=true;
+      if(this.mode!=='watch'||this.once||this.roasting) this.handBack('No readings from the roaster. It keeps its last power setting, so control it by hand now.'); }
+    else if(this.lastFrameAt!==null&&ms-this.lastFrameAt<=STALE_MS) this.stale=false; }
+}
+function planFromCurve(curve,plan,crackAt=null){
+  if(!curve.length) return null;
+  const top=curve.reduce((a,x)=>x.bean>a.bean?x:a,curve[0]);
+  let low=curve[0]; for(const x of curve) if(x.t<150&&x.bean<low.bean) low=x;
+  const rows=[],at=curve.find(x=>x.t>=15)||curve[0];
+  for(let t=Math.max(90,low.t+30);t<top.t-20;t+=60){const x=curve.find(c=>c.t>=t); if(!rows.length||x.bean>rows[rows.length-1].temp+1) rows.push({t:x.t,temp:Math.round(x.bean),p:x.p,f:x.f});}
+  while(rows.length&&rows[rows.length-1].temp>=Math.round(top.bean)) rows.pop();
+  rows.push({t:top.t,temp:Math.round(top.bean),p:top.p,f:top.f});
+  const p={p:at.p,f:at.f,d:at.d,pmax:Math.max(plan.pmax,...curve.map(x=>x.p)),drop:Math.round(top.bean),dev:crackAt===null?undefined:Math.max(20,Math.round(top.t-crackAt)),rows};
+  return planProblem(p)?null:p;
+}
+// ---- Practice roaster: a rough heat model that speaks the same packets as the real one
+class SimRoaster{
+  constructor(o={}){Object.assign(this,{drum:200,bean:25,ibts:200,p:3,f:3,d:7,state:4,clock:0,gain:130,cb:850,k:5,noise:.25,ignore:false,...o});}
+  receive(pkt){ if(this.ignore) return; const c=checksum(pkt), got=(pkt[4]|pkt[5]<<8|pkt[6]<<16|pkt[7]<<24)>>>0; if(c!==got) throw Error('bad checksum');
+    const k=Object.keys(OPCODE).find(k=>OPCODE[k]===pkt[0]),max={p:10,f:12,d:9}[k],min=k==='p'?0:1; this[k]=Math.max(min,Math.min(max,this[k]+(pkt[1]===1?1:-1))); }
+  second(){ if(this.state!==ROASTING) return; this.clock++;
+    const flow=this.k*(this.drum-this.bean); this.drum+=(this.gain*this.p-2.2*(1+.05*this.f)*(this.drum-25)-flow)/1500;
+    this.bean+=(flow-(this.bean>100&&this.bean<170?60:0))/this.cb; this.ibts+=(this.bean-this.ibts)/12; }
+  frame(){ const v=new DataView(new ArrayBuffer(64)); v.setUint8(0,0xa0); v.setFloat32(4,this.ibts+(Math.random()-.5)*2*this.noise,true); v.setFloat32(16,this.ibts-4,true);
+    v.setUint8(46,Math.floor(this.clock/60)); v.setUint8(48,this.clock%60); v.setUint8(50,this.p); v.setUint8(51,this.f); v.setUint8(53,this.d); v.setUint8(59,this.state); return v; }
+}
+</script>
+
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let plan=EXAMPLE; try{const s=JSON.parse(localStorage.getItem('plan')); if(s&&!planProblem(s)) plan=s;}catch{}
+let pilot=null,device=null,sim=null,audio=null,beeper=null,wake=null;
+
+function log(text){const li=document.createElement('li'); li.textContent=(pilot&&pilot.roasting?fmt(pilot.t)+'  ':'')+text; $('log').prepend(li);}
+function beep(){ if(!audio) return; const o=audio.createOscillator(),g=audio.createGain(); g.gain.value=.25; o.frequency.value=880; o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime+.35); }
+const phone=/Android/.test(navigator.userAgent);
+function alarm(text){ log(text); if(navigator.vibrate) navigator.vibrate([400,200,400]); $('alarmtext').textContent=text; $('alarm').hidden=false; clearInterval(beeper); beep(); beeper=setInterval(beep,1000); }
+function quiet(){ $('alarm').hidden=true; clearInterval(beeper); }
+$('ack').onclick=quiet;
+
+function newPilot(send){ pilot=new Pilot(plan,send,(kind,text)=>{ if(kind==='alarm') alarm(text); else if(kind==='log') log(text); else quiet(); }); }
+function receive(view){ const f=parseFrame(view); if(f){ pilot.onFrame(f,performance.now()); draw(); } }
+function begin(){ audio=audio||new AudioContext(); audio.resume(); quiet(); $('log').replaceChildren(); }
+async function stayAwake(){ try{wake=await navigator.wakeLock.request('screen');}catch{} }
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&(device||sim)) stayAwake();
+  // Android may freeze a hidden page at any moment, so never leave Automatic running there
+  if(document.hidden&&phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster keeps its last power setting: control it by hand.'); draw(); } });
+
+$('connect').onclick=async()=>{
+  if(device) return disconnect('Disconnected.');
+  if(!navigator.usb){ $('status').textContent=phone?'No USB access here. On a phone, the app must be opened in Chrome from its https web address, not as a downloaded file.':'This browser cannot use USB. Open this file in Chrome or Edge on the laptop.'; return; }
+  begin();
+  let d; try{ d=await navigator.usb.requestDevice({filters:[{vendorId:0x0483,productId:0xa4cd}]}); }
+  catch(e){ $('status').textContent=e.name==='NotFoundError'?'No roaster chosen. Check the cable, and that the roaster is set to “USB for RoasTime”.':'Could not ask for USB: '+e.message; return; }
+  try{
+    await d.open(); if(!d.configuration||d.configuration.configurationValue!==1) await d.selectConfiguration(1);
+    await d.claimInterface(1);
+    const eps=d.configuration.interfaces.find(i=>i.interfaceNumber===1).alternate.endpoints,inn=eps.find(e=>e.direction==='in'),out=eps.find(e=>e.direction==='out');
+    if(!inn||!out) throw Error('unexpected USB layout');
+    device=d; newPilot(pkt=>d.transferOut(out.endpointNumber,pkt).catch(e=>log('Command failed: '+e.message)));
+    $('status').textContent='Connected, waiting for readings'; stayAwake(); draw();
+    (async()=>{ while(device===d){ const r=await d.transferIn(inn.endpointNumber,64); if(r.status==='stall') await d.clearHalt('in',inn.endpointNumber); else if(r.data) receive(r.data); } })()
+      .catch(e=>{ if(device===d) disconnect('Connection lost ('+e.message+').'); });
+  }catch(e){ try{await d.close();}catch{} $('status').textContent='Found the roaster but could not open it. Fully quit RoasTime (and Artisan), replug the cable and try again. ('+e.message+')'; }
+};
+function disconnect(why){ const d=device; device=null; const risky=pilot&&pilot.roasting; pilot&&(pilot.mode='watch',pilot.once=false);
+  $('status').textContent=why; if(risky) alarm(why+' The roaster keeps its last power setting. Control it by hand now.'); if(d) d.close().catch(()=>{}); draw(); }
+
+$('practice').onclick=()=>{
+  if(sim){ clearInterval(sim.timer); sim=null; pilot=null; quiet(); $('status').textContent='Not connected'; return draw(); }
+  begin(); sim=new SimRoaster(); newPilot(p=>sim.receive(p)); const s=sim; let n=0;
+  $('status').textContent='Practice roast, 10× speed. No roaster involved.';
+  sim.timer=setInterval(()=>{ if(++n===20) s.state=ROASTING; s.second(); receive(s.frame()); if(pilot&&pilot.dropped&&!s.drop) s.drop=n; if(s.drop&&n-s.drop>50){ s.state=7; } },100);
+  receive(sim.frame());
+};
+setInterval(()=>{ if(pilot&&(device||sim)) pilot.tick(performance.now()); },1000);
+addEventListener('beforeunload',e=>{ if(device&&pilot&&pilot.roasting) e.preventDefault(); });
+
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{
+  if(!pilot) return; const m=b.dataset.mode;
+  if(m==='auto'&&pilot.mode!=='auto'&&device&&!confirm('Automatic will change power, fan and drum by itself. Stay next to the roaster the whole time.\n\nThe app cannot open the door, and if the laptop stops, the roaster keeps its last power setting.\n\nTurn on Automatic?')) return;
+  const no=pilot.setMode(m); if(no) alarm(no); else log('Mode: '+b.textContent); draw(); });
+$('heatoff').onclick=()=>{ pilot.heatOff(); log('Heat off pressed.'); draw(); };
+$('crack').onclick=()=>{ pilot.markCrack(); draw(); };
+$('apply').onclick=()=>{ pilot.apply(); draw(); };
+
+// ---- drawing
+function draw(){
+  const n=pilot&&pilot.now,ror=pilot&&pilot.roasting?pilot.ror():null,set=(id,v)=>$('r-'+id).textContent=v;
+  set('t',n&&pilot.curve.length?fmt(pilot.roasting?pilot.t:pilot.curve[pilot.curve.length-1].t):'–'); set('bean',n?n.bean.toFixed(1)+'°':'–'); set('probe',n?n.probe.toFixed(1)+'°':'–');
+  set('ror',ror===null?'–':ror.toFixed(1)+'°'); set('p',n?'P'+n.p:'–'); set('dev',pilot&&pilot.roasting&&pilot.crackAt!==null?fmt(pilot.t-pilot.crackAt):'–'); set('f',n?'F'+n.f:'–'); set('d',n?'D'+n.d:'–');
+  if(device&&n) $('status').textContent='Connected: '+(STATES[n.state]||'state '+n.state);
+  $('connect').textContent=device?'Disconnect':'Connect roaster'; $('connect').disabled=!!sim; $('practice').textContent=sim?'Stop practice':'Practice roast'; $('practice').disabled=!!device;
+  const mode=pilot?pilot.mode:'watch';
+  document.querySelectorAll('[data-mode]').forEach(b=>{b.classList.toggle('on',b.dataset.mode===mode); b.setAttribute('aria-pressed',b.dataset.mode===mode); b.disabled=!pilot;});
+  $('crack').disabled=!(pilot&&pilot.roasting&&pilot.crackAt===null); $('heatoff').disabled=!n; const s=pilot&&pilot.suggestion; $('apply').hidden=!s; if(s) $('apply').textContent=`Apply P${s.p} F${s.f}`;
+  $('hint').textContent={watch:'Only records. You run the roast on the roaster’s own panel; nothing is sent to it.',
+    suggest:s?`Suggestion: power ${s.p}, fan ${s.f}. Press Apply, or ignore it.`:'Shows a change when the roast drifts from the plan. Nothing is sent until you press Apply.',
+    auto:'Follows the plan by changing power, fan and drum. Change anything on the roaster’s panel to take over.'+(phone?' Keep this app on screen: switching away turns Automatic off.':'')}[mode];
+  const done=pilot&&pilot.curve.length>60; $('save').disabled=!done; $('useplan').disabled=!done||pilot.roasting;
+  $('saveplan').disabled=!!(pilot&&pilot.roasting);
+  chart();
+}
+function chart(){
+  const c=$('chart'),r=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight; c.width=W*r; c.height=H*r;
+  const g=c.getContext('2d'),css=getComputedStyle(document.documentElement),col=k=>css.getPropertyValue('--'+k).trim(); g.scale(r,r); g.font='13px system-ui';
+  const curve=pilot?pilot.curve:[],end=Math.max(plan.rows[plan.rows.length-1].t+60,curve.length?curve[curve.length-1].t+20:0);
+  const L=38,R=12,top=12,bot=H-86,x=t=>L+(W-L-R)*t/end,y=v=>bot-(bot-top)*(Math.max(50,Math.min(240,v))-50)/190;
+  g.lineWidth=1; g.strokeStyle=col('line'); g.fillStyle=col('dim');
+  for(let v=50;v<=200;v+=50){g.beginPath();g.moveTo(L,y(v));g.lineTo(W-R,y(v));g.stroke();g.fillText(v+'°',2,y(v)+4);}
+  g.textAlign='center'; for(let t=0;t<=end;t+=120) g.fillText(fmt(t),x(t),H-4); g.textAlign='left';
+  g.strokeStyle=g.fillStyle=col('plan'); g.lineWidth=2; g.setLineDash([6,5]); g.beginPath(); plan.rows.forEach((q,i)=>i?g.lineTo(x(q.t),y(q.temp)):g.moveTo(x(q.t),y(q.temp))); g.stroke(); g.setLineDash([]);
+  g.fillText('Plan',x(plan.rows[1].t)+12,y(plan.rows[1].temp)+18);
+  const pb=H-24,ph=40; g.fillStyle=col('dim'); g.fillText('Power',L+2,pb-ph-6); g.strokeStyle=col('line'); g.lineWidth=1; g.beginPath(); g.moveTo(L,pb); g.lineTo(W-R,pb); g.stroke();
+  if(!curve.length) return;
+  g.strokeStyle=col('accent'); g.lineWidth=2.5; g.beginPath(); curve.forEach((q,i)=>i?g.lineTo(x(q.t),y(q.bean)):g.moveTo(x(q.t),y(q.bean))); g.stroke();
+  g.strokeStyle=col('hot'); g.lineWidth=2; g.beginPath(); curve.forEach((q,i)=>{const Y=pb-ph*q.p/14; if(i) g.lineTo(x(q.t),pb-ph*curve[i-1].p/14); i?g.lineTo(x(q.t),Y):g.moveTo(x(q.t),Y);}); g.stroke();
+}
+addEventListener('resize',chart);
+
+// ---- plan editor
+const FIELDS=[['p','Start power'],['f','Start fan'],['d','Drum'],['pmax','Highest power'],['drop','Drop at °C'],['dev','Secs after crack*']];
+function rowEl(r){ const tr=document.createElement('tr'); for(const [k,v,l] of [['t',r?fmt(r.t):'','Time'],['temp',r?r.temp:'','Bean temperature'],['p',r&&r.p!==undefined?r.p:'','Power, optional'],['f',r?r.f:'','Fan']]){const i=document.createElement('input'); i.dataset.k=k; i.value=v; i.setAttribute('aria-label',l); tr.append(Object.assign(document.createElement('td')));tr.lastChild.append(i);} const b=document.createElement('button'); b.textContent='Remove'; b.onclick=()=>tr.remove(); const td=document.createElement('td'); td.append(b); tr.append(td); return tr; }
+function showPlan(){ $('planfields').replaceChildren(...FIELDS.map(([k,l])=>{const e=document.createElement('label'); e.textContent=l; const i=document.createElement('input'); i.id='f-'+k; i.inputMode='numeric'; i.value=plan[k]??''; e.append(i); return e;})); $('rows').replaceChildren(...plan.rows.map(rowEl)); chart(); }
+const num=s=>s.trim()===''?NaN:Number(s.replace(',','.')), secs=s=>{const m=/^(\d+):([0-5]\d)$/.exec(s.trim()); return m?m[1]*60+ +m[2]:NaN;};
+function setPlan(p){ plan=p; if(pilot) pilot.plan=p; try{localStorage.setItem('plan',JSON.stringify(p));}catch{} showPlan(); }
+$('addrow').onclick=()=>$('rows').append(rowEl(null));
+$('saveplan').onclick=()=>{ const p={rows:[...$('rows').children].map(tr=>{const v=k=>tr.querySelector(`[data-k=${k}]`).value; return {t:secs(v('t')),temp:num(v('temp')),p:v('p').trim()?num(v('p')):undefined,f:num(v('f'))};})}; for(const [k] of FIELDS) p[k]=num($('f-'+k).value); if(!$('f-dev').value.trim()) delete p.dev;
+  const bad=planProblem(p); $('planmsg').textContent=bad||(p.f>5||p.rows.some(q=>q.f>5)?'Saved. Careful: fan 6 or higher can cool the drum sharply.':'Saved.'); if(!bad) setPlan(p); };
+$('useplan').onclick=()=>{ const p=planFromCurve(pilot.curve.filter(q=>q.t<=pilot.heatCutAt),plan,pilot.crackAt); $('planmsg').textContent=p?'This roast is now the plan.':'This roast was too short or uneven to use as a plan.'; if(p) setPlan(p); $('planmsg').scrollIntoView({block:'center'}); };
+$('save').onclick=()=>{ const csv='seconds,bean_c,probe_c,power,fan,drum\n'+pilot.curve.map(q=>[q.t,q.bean.toFixed(1),q.probe.toFixed(1),q.p,q.f,q.d].join()).join('\n'); const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'})); a.download='roast-'+new Date().toISOString().slice(0,16).replace(/[T:]/g,'-')+'.csv'; a.click(); URL.revokeObjectURL(a.href); };
+showPlan(); draw();
+</script>
+</body></html>
