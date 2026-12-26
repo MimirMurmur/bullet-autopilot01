@@ -17,7 +17,7 @@ section{background:var(--card);border:1px solid var(--line);border-radius:10px;p
 button,input{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:8px 12px;min-height:42px}
 button{cursor:pointer}button:disabled{opacity:.45;cursor:default}
 button.on{background:var(--accent);border-color:var(--accent);color:var(--card);font-weight:600}
-#heatoff{border:2px solid var(--hot);color:var(--hot);font-weight:700}
+#stop,#heatoff{border:2px solid var(--hot);color:var(--hot);font-weight:700}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .read{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:12px}
 .read b{display:block;font-size:26px;font-variant-numeric:tabular-nums;line-height:1.2}.read span{color:var(--dim);font-size:14px}
@@ -46,7 +46,7 @@ dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);bord
 <div><span>After crack</span><b id="r-dev">–</b></div><div><span>Power</span><b id="r-p">–</b></div><div><span>Fan</span><b id="r-f">–</b></div><div><span>Drum</span><b id="r-d">–</b></div></div></section>
 <section id="controls"><div class="row" id="modes">
 <button data-mode="watch" aria-pressed="true">Watch</button><button data-mode="suggest" aria-pressed="false">Suggest</button><button data-mode="auto" aria-pressed="false">Automatic</button>
-<button id="preheat" hidden>Preheat</button><button id="start" hidden>Start roast</button><button id="crack" disabled>First crack</button><button id="apply" hidden></button><span style="flex:1"></span><button id="heatoff" disabled>Heat off</button></div>
+<button id="preheat" hidden>Preheat</button><button id="start" hidden>Start roast</button><button id="stop" hidden>Stop preheat</button><button id="crack" disabled>First crack</button><button id="apply" hidden></button><span style="flex:1"></span><button id="heatoff" disabled>Heat off</button></div>
 <p id="hint"></p></section>
 <section><canvas id="chart" role="img" aria-label="Bean temperature against the plan, with power level below"></canvas>
 <div class="row" style="margin-top:10px"><button id="save" disabled>Save roast (CSV)</button><button id="useplan" disabled>Use this roast as the plan</button></div></section>
@@ -129,7 +129,7 @@ function planPower(plan,t){ // 0 where the plan gives no power, so only the roas
 // ---- Pilot: watches frames and decides. It only sends in Automatic, or after Apply / Heat off is pressed.
 const CLOSE_IN=60, DECIDE_EVERY=15, BASE=180, GAIN=.3, CONFIRM_MS=3000, STALE_MS=4000;
 class Pilot{
-  constructor(plan,send,notify){Object.assign(this,{plan,send,notify,mode:'watch',once:false,pending:null,goal:null,now:null,curve:[],suggestion:null,phase:null,dropped:false,offset:0,bad:0,lastDecision:-99,lastFrameAt:null});}
+  constructor(plan,send,notify){Object.assign(this,{plan,send,notify,mode:'watch',once:false,pending:null,goal:null,now:null,curve:[],suggestion:null,phase:null,stopping:null,dropped:false,offset:0,bad:0,lastDecision:-99,lastFrameAt:null});}
   get roasting(){return !!this.now&&this.now.state===ROASTING;}
   get t(){return this.now?this.now.clock-this.offset:0;}
   ror(){ // °C per minute, straight-line fit over the last 25 s
@@ -139,6 +139,7 @@ class Pilot{
     return 60*s.reduce((a,x)=>a+(x.t-mt)*(x.bean-mb),0)/s.reduce((a,x)=>a+(x.t-mt)**2,0);
   }
   setMode(m){ // returns a reason if refused
+    if(this.stopping) return 'Wait until preheat has stopped.';
     if(m==='auto'){
       if(this.roasting&&this.dropped) return 'The drop temperature has been reached. Automatic starts again with the next roast.';
       if(this.roasting&&this.t>this.plan.rows[0].t+60&&Math.abs(this.now.bean-target(this.plan,this.t))>15) return 'The beans are more than 15 °C away from the plan, so Automatic would not be safe to start now.';
@@ -151,7 +152,7 @@ class Pilot{
     if(this.now){this.goal={p:0,f:this.now.f,d:this.now.d}; this.once=true; this.act(performance.now());} }
   stage(from,preheat){ // one PRS press, only from the stage we expect, on a fresh reading, and never repeated
     const ms=performance.now();
-    if(this.phase) return 'Still waiting for the roaster to react.';
+    if(this.phase||this.stopping) return 'Still waiting for the roaster to react.';
     if(!this.now||ms-this.lastFrameAt>1500) return 'No fresh readings from the roaster, so nothing was sent.';
     if(this.hadError) return 'The roaster reports an error, so nothing was sent.';
     if(this.now.state!==from) return 'The roaster has already moved on, so nothing was sent.';
@@ -159,12 +160,25 @@ class Pilot{
     else { this.send(prsPacket()); this.phase={from,at:ms,pressed:true}; }
     return '';
   }
+  // There is no cancel command, so step Preheat → Charge → Roast → Cooling: one press per stage, each confirmed first.
+  stopPreheat(){ const ms=performance.now();
+    if(!this.now||ms-this.lastFrameAt>1500) return 'No fresh readings from the roaster, so nothing was sent. Stop it with PRS on the roaster.';
+    if(![2,3,4].includes(this.now.state)) return 'The roaster is not preheating, so nothing was sent.';
+    this.mode='watch'; this.once=false; this.suggestion=null; this.stopping={began:ms,state:this.now.state,since:ms-1000}; this.notify('log','Stopping preheat'); return '';
+  }
+  stopCheck(f,ms){
+    const q=this.stopping; if(!q) return;
+    if(f.state!==q.state){ q.state=f.state; q.since=ms; }
+    if(![2,3,4,ROASTING].includes(f.state)){ this.stopping=null; this.notify('log','Preheat stopped. Roaster is now: '+(STATES[f.state]||'state '+f.state)); return; }
+    if(ms-q.began>30000){ this.stopping=null; return this.notify('alarm','Preheat could not be stopped from here. Use PRS on the roaster.'); }
+    if(!this.phase&&ms-q.since>=1000){ this.phase={from:f.state,at:ms,pressed:true}; this.send(prsPacket()); } // wait 1 s in each stage first
+  }
   stageCheck(f,ms){
     const q=this.phase; if(!q) return;
     if(f.state!==q.from){ this.phase=null; if(q.pressed) this.notify('log','Roaster is now: '+(STATES[f.state]||'state '+f.state)); }
     else if(!q.pressed&&ms-q.at>3000){ this.phase=null; this.notify('alarm','Readings paused before preheat could start, so it was not started.'); }
     else if(!q.pressed&&ms-q.at>=600){ q.pressed=true; q.at=ms; this.send(prsPacket()); }
-    else if(q.pressed&&ms-q.at>5000){ this.phase=null; this.notify('alarm','The roaster did not react to the start command. Look at its display and use its own buttons.'); }
+    else if(q.pressed&&ms-q.at>5000){ this.phase=null; this.stopping=null; this.notify('alarm','The roaster did not react to the command. Look at its display and use its own buttons.'); }
   }
   markCrack(){ if(this.roasting&&this.crackAt===null){ this.crackAt=this.t; this.notify('log','First crack.'); } }
   apply(){ if(this.suggestion&&this.now){this.goal={p:this.suggestion.p,f:this.suggestion.f,d:this.now.d}; this.once=true; this.suggestion=null; this.act(performance.now());} }
@@ -182,7 +196,7 @@ class Pilot{
       if(this.now&&this.once){ this.now={...this.now,p:f.p,f:f.f,d:f.d,state:f.state}; this.confirm(f,ms); this.act(ms); }
       return; }
     this.bad=0;
-    const was=this.now; this.now=f; this.stageCheck(f,ms);
+    const was=this.now; this.now=f; this.stageCheck(f,ms); this.stopCheck(f,ms);
     if(f.state===ROASTING&&(!was||was.state!==ROASTING)){
       this.offset=was?f.clock:0; // connected mid-roast: trust the roaster's own clock
       this.curve=[]; this.dropped=false; this.heatCutAt=Infinity; this.crackAt=null; this.lastDecision=-99; this.pending=null; this.once=false;
@@ -301,7 +315,8 @@ async function stayAwake(){ try{wake=await navigator.wakeLock.request('screen');
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&(device||sim)) stayAwake();
   // Android may freeze a hidden page at any moment, so never leave Automatic running there
   if(document.hidden) wentHidden(); });
-function wentHidden(){ if(phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster may keep heating: control it by hand.'); draw(); } if(phone&&pilot&&pilot.phase&&!pilot.phase.pressed) pilot.phase=null; }
+function wentHidden(){ if(phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster may keep heating: control it by hand.'); draw(); } if(phone&&pilot&&pilot.phase&&!pilot.phase.pressed) pilot.phase=null;
+  if(phone&&pilot&&pilot.stopping){ pilot.stopping=null; alarm('The app went into the background before preheat had stopped. Check the roaster and stop it with PRS.'); } }
 
 $('connect').onclick=async()=>{
   if(device) return disconnect('Disconnected.');
@@ -376,7 +391,8 @@ document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{
 function ask(from,text,yes,go){ const d=$('ask'); d.from=from; $('asktext').textContent=text; $('askyes').textContent=yes; $('askyes').onclick=()=>{ d.close(); const no=go(); if(no) alarm(no); draw(); }; d.showModal(); }
 $('askno').onclick=()=>$('ask').close();
 $('preheat').onclick=()=>{ const c=plan.pre; if(!c) return alarm('Enter a preheat temperature in the roast plan first, then save the plan.');
-  ask(0,`Heat the roaster to ${c} °C now?\n\nUsual range: 200–240 for 350 g, 230–275 for 500 g, 275–310 for 750 g and up.\n\nOnly continue if you are standing at the roaster, the drum is empty, the smoke outlet is clear and this app’s numbers match the roaster’s display.\n\nOnce it starts, check that the display says ${c} °C. There is no single cancel button: to stop, use the roaster’s own panel.`,'Start preheating',()=>pilot.stage(0,c)); };
+  ask(0,`Heat the roaster to ${c} °C now?\n\nUsual range: 200–240 for 350 g, 230–275 for 500 g, 275–310 for 750 g and up.\n\nOnly continue if you are standing at the roaster, the drum is empty, the smoke outlet is clear and this app’s numbers match the roaster’s display.\n\nOnce it starts, check that the display says ${c} °C. To stop, press Stop preheat here, or step through to Cooling with PRS on the roaster.`,'Start preheating',()=>pilot.stage(0,c)); };
+$('stop').onclick=()=>{ const no=pilot.stopPreheat(); if(no) alarm(no); draw(); };
 $('start').onclick=()=>ask(4,'Normally the roaster notices the beans and starts by itself.\n\nOnly press this if all the beans are in, the chute plug is back, and the roaster has not started about 10 seconds later.','Beans are in, start',()=>pilot.stage(4));
 $('heatoff').onclick=()=>{ pilot.heatOff(); log('Heat off pressed.'); draw(); };
 $('crack').onclick=()=>{ pilot.markCrack(); draw(); };
@@ -388,13 +404,13 @@ function draw(){
   set('t',n&&pilot.curve.length?fmt(pilot.roasting?pilot.t:pilot.curve[pilot.curve.length-1].t):'–'); set('bean',n?n.bean.toFixed(1)+'°':'–'); set('probe',n?n.probe.toFixed(1)+'°':'–');
   set('ror',ror===null?'–':ror.toFixed(1)+'°'); set('p',n?'P'+n.p:'–'); set('dev',pilot&&pilot.roasting&&pilot.crackAt!==null?fmt(pilot.t-pilot.crackAt):'–'); set('f',n?'F'+n.f:'–'); set('d',n?'D'+n.d:'–');
   if((device||sim)&&n) $('status').textContent=(sim?'Practice, 10× speed: ':'Connected: ')+(STATES[n.state]||'state '+n.state);
-  $('preheat').hidden=!(n&&n.state===0); $('start').hidden=!(n&&n.state===4); $('preheat').disabled=$('start').disabled=!!(pilot&&pilot.phase);
+  $('preheat').hidden=!(n&&n.state===0); $('start').hidden=!(n&&n.state===4)||!!pilot.stopping; $('stop').hidden=!(n&&[2,3,4].includes(n.state)); $('stop').disabled=!!(pilot&&pilot.stopping); $('preheat').disabled=$('start').disabled=!!(pilot&&pilot.phase);
   if($('ask').open&&(!n||n.state!==$('ask').from)) $('ask').close();
   $('connect').textContent=device?'Disconnect':'Connect roaster'; $('connect').disabled=!!sim; $('practice').textContent=sim?'Stop practice':'Practice roast'; $('practice').disabled=!!device;
   const mode=pilot?pilot.mode:'watch';
   document.querySelectorAll('[data-mode]').forEach(b=>{b.classList.toggle('on',b.dataset.mode===mode); b.setAttribute('aria-pressed',b.dataset.mode===mode); b.disabled=!pilot;});
   $('crack').disabled=!(pilot&&pilot.roasting&&pilot.crackAt===null); $('heatoff').disabled=!(pilot&&pilot.roasting); const s=pilot&&pilot.suggestion; $('apply').hidden=!s; if(s) $('apply').textContent=`Apply P${s.p} F${s.f}`;
-  $('hint').textContent={watch:'Only records. Nothing is sent to the roaster unless you press Preheat, Start roast or Heat off.',
+  $('hint').textContent={watch:'Only records. Nothing is sent to the roaster unless you press Preheat, Stop preheat, Start roast or Heat off.',
     suggest:s?`Suggestion: power ${s.p}, fan ${s.f}. Press Apply, or ignore it.`:'Shows a change when the roast drifts from the plan. Nothing is sent until you press Apply.',
     auto:'Follows the plan by changing power, fan and drum. Change anything on the roaster’s panel to take over.'+(phone?' Keep this app on screen: switching away turns Automatic off.':'')}[mode];
   const done=pilot&&pilot.curve.length>60; $('save').disabled=!done; $('useplan').disabled=!done||pilot.roasting;
