@@ -273,10 +273,12 @@ function begin(){ audio=audio||new AudioContext(); audio.resume(); quiet(); $('l
 async function stayAwake(){ try{wake=await navigator.wakeLock.request('screen');}catch{} }
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&(device||sim)) stayAwake();
   // Android may freeze a hidden page at any moment, so never leave Automatic running there
-  if(document.hidden&&phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster keeps its last power setting: control it by hand.'); draw(); } });
+  if(document.hidden) wentHidden(); });
+function wentHidden(){ if(phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster keeps its last power setting: control it by hand.'); draw(); } }
 
 $('connect').onclick=async()=>{
   if(device) return disconnect('Disconnected.');
+  if(window.AndroidUsb) return connectNative();
   if(useSerial&&navigator.serial&&!phone) return connectSerial();
   if(!navigator.usb){ $('status').textContent=phone?'No USB access here. On a phone, the app must be opened in Chrome from its https web address, not as a downloaded file.':'This browser cannot use USB. Open this file in Chrome or Edge on the laptop.'; return; }
   begin();
@@ -293,10 +295,24 @@ $('connect').onclick=async()=>{
       .catch(e=>{ if(device===d) disconnect('Connection lost ('+e.message+').'); });
   }catch(e){ try{await d.close();}catch{}
     const layout=d.configuration?d.configuration.interfaces.map(i=>i.interfaceNumber+':'+i.alternates[0].interfaceClass).join(' '):'unknown';
-    if(/claim/i.test(e.message)&&phone){ $('status').textContent='Android is holding the roaster’s USB connection, and Chrome on this phone cannot take it over. Close other tabs with this app and replug once; if it still fails, use a laptop. (USB layout '+layout+')'; return; }
+    if(/claim/i.test(e.message)&&phone){ $('status').textContent='Android is holding the roaster’s USB connection, and Chrome on this phone cannot take it over. Close other tabs with this app and replug once; if it still fails, use the Android app or a laptop. (USB layout '+layout+')'; return; }
     if(/claim/i.test(e.message)&&navigator.serial){ setLink(true); $('status').textContent='The system is holding the USB connection. Tap Connect roaster again to use the serial route instead.'; return; }
     $('status').textContent='Found the roaster but could not open it. Fully quit RoasTime (and Artisan), replug the cable and try again. ('+e.message+')'; }
 };
+// ---- Inside the Android app: AndroidUsb.connect/send/close, and the app calls nativeUsb(event, data) back
+let nativeSplit=null;
+function connectNative(){ begin(); $('status').textContent='Looking for the roaster'; AndroidUsb.connect(); }
+function nativeUsb(event,data){
+  if(event==='open'){
+    const link={close:async()=>AndroidUsb.close()}; let seen=false; device=link;
+    newPilot(pkt=>{ if(!AndroidUsb.send(btoa(String.fromCharCode(...pkt)))) log('Command failed.'); });
+    nativeSplit=frameSplitter(v=>{seen=true; receive(v);});
+    $('status').textContent='Connected, waiting for readings'; draw();
+    setTimeout(()=>{ if(device===link&&!seen) $('status').textContent='Connected, but no readings yet. Check that the roaster is set to “USB for RoasTime”.'; },6000);
+  }else if(event==='data'){ if(device) nativeSplit(Uint8Array.from(atob(data),c=>c.charCodeAt(0))); }
+  else if(event==='lost'){ if(device) disconnect('Connection lost ('+data+').'); }
+  else $('status').textContent=data;
+}
 async function connectSerial(){
   begin(); let port;
   try{ port=await navigator.serial.requestPort({filters:[{usbVendorId:0x0483,usbProductId:0xa4cd}]}); }
@@ -378,7 +394,7 @@ $('addrow').onclick=()=>$('rows').append(rowEl(null));
 $('saveplan').onclick=()=>{ const p={rows:[...$('rows').children].map(tr=>{const v=k=>tr.querySelector(`[data-k=${k}]`).value; return {t:secs(v('t')),temp:num(v('temp')),p:v('p').trim()?num(v('p')):undefined,f:num(v('f'))};})}; for(const [k] of FIELDS) p[k]=num($('f-'+k).value); if(!$('f-dev').value.trim()) delete p.dev;
   const bad=planProblem(p); $('planmsg').textContent=bad||(p.f>5||p.rows.some(q=>q.f>5)?'Saved. Careful: fan 6 or higher can cool the drum sharply.':'Saved.'); if(!bad) setPlan(p); };
 $('useplan').onclick=()=>{ const p=planFromCurve(pilot.curve.filter(q=>q.t<=pilot.heatCutAt),plan,pilot.crackAt); $('planmsg').textContent=p?'This roast is now the plan.':'This roast was too short or uneven to use as a plan.'; if(p) setPlan(p); $('planmsg').scrollIntoView({block:'center'}); };
-$('save').onclick=()=>{ const csv='seconds,bean_c,probe_c,power,fan,drum\n'+pilot.curve.map(q=>[q.t,q.bean.toFixed(1),q.probe.toFixed(1),q.p,q.f,q.d].join()).join('\n'); const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'})); a.download='roast-'+new Date().toISOString().slice(0,16).replace(/[T:]/g,'-')+'.csv'; a.click(); URL.revokeObjectURL(a.href); };
+$('save').onclick=()=>{ const csv='seconds,bean_c,probe_c,power,fan,drum\n'+pilot.curve.map(q=>[q.t,q.bean.toFixed(1),q.probe.toFixed(1),q.p,q.f,q.d].join()).join('\n'); const name='roast-'+new Date().toISOString().slice(0,16).replace(/[T:]/g,'-')+'.csv'; if(window.AndroidUsb) return AndroidUsb.saveCsv(name,csv); const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'})); a.download=name; a.click(); URL.revokeObjectURL(a.href); };
 showPlan(); draw();
 </script>
 </body></html>
