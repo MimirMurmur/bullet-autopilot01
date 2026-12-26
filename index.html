@@ -209,8 +209,8 @@ class Pilot{
     // aim around the plan's own power, shifted by how this roast has differed from it; without one, around the average power of the last 3 minutes: heat takes about a minute to reach the beans
     const recent=this.curve.filter(q=>q.t>t-BASE), base=planPower(plan,t)+recent.reduce((a,q)=>a+q.p-planPower(plan,q.t),0)/recent.length;
     const aim=base+GAIN*gap-f.p;
-    const late=this.crackAt!==null||f.bean>=plan.drop-15; // from about first crack on, heat may only go down
-    const step=Math.abs(aim)<.75||(late&&aim>0)?0:Math.sign(aim);
+    const late=this.crackAt!==null||f.bean>=plan.drop-15; // from about first crack on, heat may only go down, unless the roast is about to stall
+    const step=Math.abs(aim)<.75||(late&&aim>0&&ror>3)?0:Math.sign(aim);
     let fan=plan.f; for(const r of plan.rows) if(t>=r.t) fan=r.f;
     this.want({p:Math.max(1,Math.min(plan.pmax,f.p+step)),f:fan,d:f.d});
   }
