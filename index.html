@@ -83,6 +83,13 @@ function parseFrame(v){
   if(type===0xa1) return {errors:v.getUint8(4)};
   return null;
 }
+// Over a serial connection the same 64-byte frames arrive as a plain stream, so find where each one starts.
+function frameSplitter(emit){
+  let buf=new Uint8Array(0); const head=b=>b>=0xa0&&b<=0xa4;
+  return chunk=>{ const j=new Uint8Array(buf.length+chunk.length); j.set(buf); j.set(chunk,buf.length); let i=0;
+    while(j.length-i>64) if(head(j[i])&&head(j[i+64])){ emit(new DataView(j.slice(i,i+64).buffer)); i+=64; } else i++;
+    buf=j.slice(i); };
+}
 // ---- Plan
 const EXAMPLE={p:8,f:2,d:9,pmax:9,drop:211,dev:90,rows:[{t:90,temp:110,f:2},{t:180,temp:137,f:3},{t:270,temp:161,f:3},{t:360,temp:180,f:4},{t:480,temp:200,f:4},{t:570,temp:211,f:5}]};
 const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
@@ -249,6 +256,8 @@ class SimRoaster{
 'use strict';
 const $=id=>document.getElementById(id);
 let plan=EXAMPLE; try{const s=JSON.parse(localStorage.getItem('plan')); if(s&&!planProblem(s)) plan=s;}catch{}
+let useSerial=false; try{useSerial=localStorage.getItem('link')==='serial';}catch{}
+const setLink=v=>{useSerial=v; try{localStorage.setItem('link',v?'serial':'usb');}catch{}};
 let pilot=null,device=null,sim=null,audio=null,beeper=null,wake=null;
 
 function log(text){const li=document.createElement('li'); li.textContent=(pilot&&pilot.roasting?fmt(pilot.t)+'  ':'')+text; $('log').prepend(li);}
@@ -268,6 +277,7 @@ document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&(device|
 
 $('connect').onclick=async()=>{
   if(device) return disconnect('Disconnected.');
+  if(useSerial&&navigator.serial) return connectSerial();
   if(!navigator.usb){ $('status').textContent=phone?'No USB access here. On a phone, the app must be opened in Chrome from its https web address, not as a downloaded file.':'This browser cannot use USB. Open this file in Chrome or Edge on the laptop.'; return; }
   begin();
   let d; try{ d=await navigator.usb.requestDevice({filters:[{vendorId:0x0483,productId:0xa4cd}]}); }
@@ -281,8 +291,27 @@ $('connect').onclick=async()=>{
     $('status').textContent='Connected, waiting for readings'; stayAwake(); draw();
     (async()=>{ while(device===d){ const r=await d.transferIn(inn.endpointNumber,64); if(r.status==='stall') await d.clearHalt('in',inn.endpointNumber); else if(r.data) receive(r.data); } })()
       .catch(e=>{ if(device===d) disconnect('Connection lost ('+e.message+').'); });
-  }catch(e){ try{await d.close();}catch{} $('status').textContent='Found the roaster but could not open it. Fully quit RoasTime (and Artisan), replug the cable and try again. ('+e.message+')'; }
+  }catch(e){ try{await d.close();}catch{}
+    if(/claim/i.test(e.message)&&navigator.serial){ setLink(true); $('status').textContent='The system is holding the USB connection. Tap Connect roaster again to use the serial route instead.'; return; }
+    if(/claim/i.test(e.message)&&phone){ $('status').textContent='Android is holding the USB connection, and this Chrome has no serial route. Update Chrome to version 148 or newer and try again.'; return; }
+    $('status').textContent='Found the roaster but could not open it. Fully quit RoasTime (and Artisan), replug the cable and try again. ('+e.message+')'; }
 };
+async function connectSerial(){
+  begin(); let port;
+  try{ port=await navigator.serial.requestPort({filters:[{usbVendorId:0x0483,usbProductId:0xa4cd}]}); }
+  catch(e){ setLink(false); $('status').textContent='No roaster chosen on the serial route. Tap Connect roaster to start again. ('+e.message+')'; return; }
+  try{
+    await port.open({baudRate:115200}); await port.setSignals({dataTerminalReady:true}).catch(()=>{});
+    const reader=port.readable.getReader(),writer=port.writable.getWriter(); let bytes=0;
+    const link={close:async()=>{ await reader.cancel().catch(()=>{}); reader.releaseLock(); writer.releaseLock(); await port.close(); }};
+    device=link; newPilot(pkt=>writer.write(pkt).catch(e=>log('Command failed: '+e.message)));
+    $('status').textContent='Connected by serial, waiting for readings'; stayAwake(); draw();
+    setTimeout(()=>{ if(device===link&&!pilot.now) $('status').textContent='Connected by serial, but no readings yet ('+bytes+' bytes received). Check that the roaster is set to “USB for RoasTime”.'; },6000);
+    const split=frameSplitter(receive);
+    (async()=>{ while(device===link){ const {value,done}=await reader.read(); if(done) throw Error('closed'); bytes+=value.length; split(value); } })()
+      .catch(e=>{ if(device===link) disconnect('Connection lost ('+e.message+').'); });
+  }catch(e){ setLink(false); try{await port.close();}catch{} $('status').textContent='Found the roaster but could not open the serial route. Replug the cable and try again. ('+e.message+')'; }
+}
 function disconnect(why){ const d=device; device=null; const risky=pilot&&pilot.roasting; pilot&&(pilot.mode='watch',pilot.once=false);
   $('status').textContent=why; if(risky) alarm(why+' The roaster keeps its last power setting. Control it by hand now.'); if(d) d.close().catch(()=>{}); draw(); }
 
