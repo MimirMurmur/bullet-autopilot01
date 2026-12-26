@@ -32,6 +32,7 @@ label input{width:92px;color:var(--ink)}
 table{border-collapse:collapse;margin:12px 0}th{font-size:14px;color:var(--dim);text-align:left;font-weight:500}td{padding:3px 8px 3px 0}td input{width:88px}
 @media (max-width:480px){#controls{position:sticky;top:0;z-index:1}td input{width:52px;padding:8px 6px}td{padding-right:4px}td button{padding:8px 6px}}
 #log{margin:0;padding-left:18px;max-height:170px;overflow:auto;font-size:14px}
+dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;max-width:440px;padding:18px}dialog::backdrop{background:#000a}dialog p{margin:0 0 14px;white-space:pre-line}
 #planmsg{color:var(--hot)}
 </style>
 </head>
@@ -45,7 +46,7 @@ table{border-collapse:collapse;margin:12px 0}th{font-size:14px;color:var(--dim);
 <div><span>After crack</span><b id="r-dev">–</b></div><div><span>Power</span><b id="r-p">–</b></div><div><span>Fan</span><b id="r-f">–</b></div><div><span>Drum</span><b id="r-d">–</b></div></div></section>
 <section id="controls"><div class="row" id="modes">
 <button data-mode="watch" aria-pressed="true">Watch</button><button data-mode="suggest" aria-pressed="false">Suggest</button><button data-mode="auto" aria-pressed="false">Automatic</button>
-<button id="crack" disabled>First crack</button><button id="apply" hidden></button><span style="flex:1"></span><button id="heatoff" disabled>Heat off</button></div>
+<button id="preheat" hidden>Preheat</button><button id="start" hidden>Start roast</button><button id="crack" disabled>First crack</button><button id="apply" hidden></button><span style="flex:1"></span><button id="heatoff" disabled>Heat off</button></div>
 <p id="hint"></p></section>
 <section><canvas id="chart" role="img" aria-label="Bean temperature against the plan, with power level below"></canvas>
 <div class="row" style="margin-top:10px"><button id="save" disabled>Save roast (CSV)</button><button id="useplan" disabled>Use this roast as the plan</button></div></section>
@@ -53,15 +54,16 @@ table{border-collapse:collapse;margin:12px 0}th{font-size:14px;color:var(--dim);
 <p style="margin:0 0 10px;color:var(--dim)">The starting plan is only an example. Replace it with your own numbers, or record a roast you liked in Watch and use that.</p>
 <div class="row" id="planfields"></div>
 <table><thead><tr><th>Time (m:ss)</th><th>Bean °C</th><th>Power*</th><th>Fan</th><th></th></tr></thead><tbody id="rows"></tbody></table>
-<p style="margin:0 0 10px;color:var(--dim);font-size:14px">*Optional. The drop alarm sounds at the drop temperature or this many seconds after you press First crack, whichever comes first. For power, fill in every row or leave them all blank. A recorded roast fills it in, which makes repeats closer.</p>
+<p style="margin:0 0 10px;color:var(--dim);font-size:14px">*Optional. The drop alarm sounds at the drop temperature or this many seconds after you press First crack, whichever comes first. Preheat is only used by the Preheat button. For power, fill in every row or leave them all blank. A recorded roast fills it in, which makes repeats closer.</p>
 <div class="row"><button id="addrow">Add a row</button><button id="saveplan">Save plan</button><span id="planmsg" role="status"></span></div></section>
 <section><h2>What happened</h2><ol id="log"></ol></section>
+<dialog id="ask" aria-labelledby="asktext"><p id="asktext"></p><div class="row"><button id="askno">Cancel</button><button id="askyes" class="on"></button></div></dialog>
 </main>
 
 <script id="core">
 'use strict';
 // ---- R2 USB protocol. Values checked against Artisan's R2 driver, which is used on real machines.
-const ROASTING=6, STATES={0:'Off',2:'Preheating',3:'Stabilising',4:'Ready to charge',6:'Roasting',7:'Cooling down',8:'Cooling',9:'Shutting down',11:'Starting up'};
+const ROASTING=6, STATES={0:'Ready',2:'Preheating',3:'Stabilising',4:'Ready to charge',6:'Roasting',7:'Cooling down',8:'Cooling',9:'Shutting down',11:'Starting up'};
 const OPCODE={p:0x34,f:0x31,d:0x32}, NAMES={p:'power',f:'fan',d:'drum'};
 function checksum(cmd){ // each 32-bit word is shifted only 16 times; the full CRC-32 gives a different answer
   let c=0xffffffff;
@@ -71,8 +73,8 @@ function checksum(cmd){ // each 32-bit word is shifted only 16 times; the full C
   }
   return c;
 }
-function stepPacket(key,up){
-  const cmd=[OPCODE[key],up?1:2,0xaa,0xaa], c=checksum(cmd);
+function packet(cmd){
+  const c=checksum(cmd);
   return new Uint8Array([...cmd,c&255,c>>>8&255,c>>>16&255,c>>>24]);
 }
 function parseFrame(v){
@@ -83,6 +85,9 @@ function parseFrame(v){
   if(type===0xa1) return {errors:v.getUint8(4)};
   return null;
 }
+const stepPacket=(key,up)=>packet([OPCODE[key],up?1:2,0xaa,0xaa]);
+const prsPacket=()=>packet([0x30,1,0,0]); // the PRS button: moves the roaster on to its next stage
+const preheatPacket=c=>packet([0x35,0,c>>8,c&255]);
 // Over a serial connection the same 64-byte frames arrive as a plain stream, so find where each one starts.
 function frameSplitter(emit){
   let buf=new Uint8Array(0); const head=b=>b>=0xa0&&b<=0xa4;
@@ -91,7 +96,7 @@ function frameSplitter(emit){
     buf=j.slice(i); };
 }
 // ---- Plan
-const EXAMPLE={p:8,f:2,d:9,pmax:9,drop:211,dev:90,rows:[{t:90,temp:110,f:2},{t:180,temp:137,f:3},{t:270,temp:161,f:3},{t:360,temp:180,f:4},{t:480,temp:200,f:4},{t:570,temp:211,f:5}]};
+const EXAMPLE={p:8,f:2,d:9,pmax:9,drop:211,dev:90,pre:220,rows:[{t:90,temp:110,f:2},{t:180,temp:137,f:3},{t:270,temp:161,f:3},{t:360,temp:180,f:4},{t:480,temp:200,f:4},{t:570,temp:211,f:5}]};
 const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
 function planProblem(p){
   const int=(v,a,b)=>Number.isInteger(v)&&v>=a&&v<=b;
@@ -101,6 +106,7 @@ function planProblem(p){
   if(!int(p.d,1,9)) return 'Drum must be 1 to 9.';
   if(!(p.drop>=150&&p.drop<=235)) return 'Drop temperature must be 150 to 235 °C.';
   if(p.dev!==undefined&&!int(p.dev,20,600)) return 'Seconds after first crack must be blank, or 20 to 600.';
+  if(p.pre!==undefined&&!int(p.pre,150,310)) return 'Preheat must be blank, or 150 to 310 °C.';
   if(!Array.isArray(p.rows)||p.rows.length<2) return 'The plan needs at least two rows.';
   for(let i=0;i<p.rows.length;i++){
     const r=p.rows[i],q=p.rows[i-1];
@@ -123,7 +129,7 @@ function planPower(plan,t){ // 0 where the plan gives no power, so only the roas
 // ---- Pilot: watches frames and decides. It only sends in Automatic, or after Apply / Heat off is pressed.
 const CLOSE_IN=60, DECIDE_EVERY=15, BASE=180, GAIN=.3, CONFIRM_MS=3000, STALE_MS=4000;
 class Pilot{
-  constructor(plan,send,notify){Object.assign(this,{plan,send,notify,mode:'watch',once:false,pending:null,goal:null,now:null,curve:[],suggestion:null,dropped:false,offset:0,bad:0,lastDecision:-99,lastFrameAt:null});}
+  constructor(plan,send,notify){Object.assign(this,{plan,send,notify,mode:'watch',once:false,pending:null,goal:null,now:null,curve:[],suggestion:null,phase:null,dropped:false,offset:0,bad:0,lastDecision:-99,lastFrameAt:null});}
   get roasting(){return !!this.now&&this.now.state===ROASTING;}
   get t(){return this.now?this.now.clock-this.offset:0;}
   ror(){ // °C per minute, straight-line fit over the last 25 s
@@ -141,12 +147,30 @@ class Pilot{
     this.mode=m; this.suggestion=null; this.lastDecision=-99;
     return '';
   }
-  heatOff(){ this.mode='watch'; this.suggestion=null; this.pending=null;
+  heatOff(){ if(!this.roasting) return; this.mode='watch'; this.suggestion=null; this.pending=null;
     if(this.now){this.goal={p:0,f:this.now.f,d:this.now.d}; this.once=true; this.act(performance.now());} }
+  stage(from,preheat){ // one PRS press, only from the stage we expect, on a fresh reading, and never repeated
+    const ms=performance.now();
+    if(this.phase) return 'Still waiting for the roaster to react.';
+    if(!this.now||ms-this.lastFrameAt>1500) return 'No fresh readings from the roaster, so nothing was sent.';
+    if(this.hadError) return 'The roaster reports an error, so nothing was sent.';
+    if(this.now.state!==from) return 'The roaster has already moved on, so nothing was sent.';
+    if(preheat){ this.send(preheatPacket(preheat)); this.notify('log','Preheat set to '+preheat+' °C'); this.phase={from,at:ms,pressed:false}; }
+    else { this.send(prsPacket()); this.phase={from,at:ms,pressed:true}; }
+    return '';
+  }
+  stageCheck(f,ms){
+    const q=this.phase; if(!q) return;
+    if(f.state!==q.from){ this.phase=null; if(q.pressed) this.notify('log','Roaster is now: '+(STATES[f.state]||'state '+f.state)); }
+    else if(!q.pressed&&ms-q.at>3000){ this.phase=null; this.notify('alarm','Readings paused before preheat could start, so it was not started.'); }
+    else if(!q.pressed&&ms-q.at>=600){ q.pressed=true; q.at=ms; this.send(prsPacket()); }
+    else if(q.pressed&&ms-q.at>5000){ this.phase=null; this.notify('alarm','The roaster did not react to the start command. Look at its display and use its own buttons.'); }
+  }
   markCrack(){ if(this.roasting&&this.crackAt===null){ this.crackAt=this.t; this.notify('log','First crack.'); } }
   apply(){ if(this.suggestion&&this.now){this.goal={p:this.suggestion.p,f:this.suggestion.f,d:this.now.d}; this.once=true; this.suggestion=null; this.act(performance.now());} }
   trip(why){ // something is wrong while Automatic is on: remove heat and hand back control
     if(this.mode!=='auto') return;
+    if(!this.roasting) return this.handBack(why+' Automatic is off. Check the roaster now.');
     this.heatOff(); this.notify('alarm',why+' Automatic is off and power is being turned to 0. Check the roaster now.');
   }
   handBack(why){ this.mode='watch'; this.once=false; this.pending=null; this.goal=null; this.notify('alarm',why); }
@@ -158,7 +182,7 @@ class Pilot{
       if(this.now&&this.once){ this.now={...this.now,p:f.p,f:f.f,d:f.d,state:f.state}; this.confirm(f,ms); this.act(ms); }
       return; }
     this.bad=0;
-    const was=this.now; this.now=f;
+    const was=this.now; this.now=f; this.stageCheck(f,ms);
     if(f.state===ROASTING&&(!was||was.state!==ROASTING)){
       this.offset=was?f.clock:0; // connected mid-roast: trust the roaster's own clock
       this.curve=[]; this.dropped=false; this.heatCutAt=Infinity; this.crackAt=null; this.lastDecision=-99; this.pending=null; this.once=false;
@@ -179,7 +203,7 @@ class Pilot{
     else if(q&&ms-q.at>CONFIRM_MS) return this.handBack('The roaster did not follow a '+NAMES[q.key]+' command. You have control: set the roaster by hand.');
     if(!this.sending||!this.expect) {this.expect={p:f.p,f:f.f,d:f.d}; return;}
     for(const k of ['p','f','d']) if(f[k]!==this.expect[k]&&!(q&&q.key===k&&(f[k]===q.to||f[k]===q.from)))
-      {this.expect={p:f.p,f:f.f,d:f.d}; return this.handBack('Someone changed the '+NAMES[k]+' on the roaster. You have control.');}
+      {this.expect={p:f.p,f:f.f,d:f.d}; return this.handBack(f.p===0&&f.f===12?'The roaster’s own safety switch has cut the heat (P0, F12). Press a key on the roaster.':'Someone changed the '+NAMES[k]+' on the roaster. You have control.');}
     this.expect={p:f.p,f:f.f,d:f.d};
   }
   get sending(){return this.mode==='auto'||this.once;}
@@ -219,13 +243,13 @@ class Pilot{
     else { const f=this.now; this.suggestion=(g.p!==f.p||g.f!==f.f)?{p:g.p,f:g.f}:null; }
   }
   act(ms){ // one step at a time, each confirmed by the roaster before the next
-    if(!this.sending||this.pending||!this.goal||!this.now) return;
+    if(!this.roasting||!this.sending||this.pending||!this.goal) return; // outside a roast the same buttons mean other things
     for(const k of ['p','f','d']){ const from=this.now[k],diff=this.goal[k]-from;
       if(diff){ const to=from+Math.sign(diff); this.pending={key:k,from,to,at:ms}; this.notify('log',`Set ${NAMES[k]} ${from} → ${to}`); this.send(stepPacket(k,diff>0)); return; } }
     this.once=false;
   }
   tick(ms){ if(this.lastFrameAt!==null&&ms-this.lastFrameAt>STALE_MS&&!this.stale){ this.stale=true;
-      if(this.mode!=='watch'||this.once||this.roasting) this.handBack('No readings from the roaster. It keeps its last power setting, so control it by hand now.'); }
+      if(this.mode!=='watch'||this.once||this.roasting) this.handBack('No readings from the roaster. It may keep heating, so control it by hand now.'); }
     else if(this.lastFrameAt!==null&&ms-this.lastFrameAt<=STALE_MS) this.stale=false; }
 }
 function planFromCurve(curve,plan,crackAt=null){
@@ -236,15 +260,18 @@ function planFromCurve(curve,plan,crackAt=null){
   for(let t=Math.max(90,low.t+30);t<top.t-20;t+=60){const x=curve.find(c=>c.t>=t); if(!rows.length||x.bean>rows[rows.length-1].temp+1) rows.push({t:x.t,temp:Math.round(x.bean),p:x.p,f:x.f});}
   while(rows.length&&rows[rows.length-1].temp>=Math.round(top.bean)) rows.pop();
   rows.push({t:top.t,temp:Math.round(top.bean),p:top.p,f:top.f});
-  const p={p:at.p,f:at.f,d:at.d,pmax:Math.max(plan.pmax,...curve.map(x=>x.p)),drop:Math.round(top.bean),dev:crackAt===null?undefined:Math.max(20,Math.round(top.t-crackAt)),rows};
+  const p={p:at.p,f:at.f,d:at.d,pmax:Math.max(plan.pmax,...curve.map(x=>x.p)),drop:Math.round(top.bean),pre:plan.pre,dev:crackAt===null?undefined:Math.max(20,Math.round(top.t-crackAt)),rows};
   return planProblem(p)?null:p;
 }
 // ---- Practice roaster: a rough heat model that speaks the same packets as the real one
 class SimRoaster{
   constructor(o={}){Object.assign(this,{drum:200,bean:25,ibts:200,p:3,f:3,d:7,state:4,clock:0,gain:130,cb:850,k:5,noise:.25,ignore:false,...o});}
-  receive(pkt){ if(this.ignore) return; const c=checksum(pkt), got=(pkt[4]|pkt[5]<<8|pkt[6]<<16|pkt[7]<<24)>>>0; if(c!==got) throw Error('bad checksum');
+  receive(pkt){ if(this.ignore) return;
+    if(pkt[0]===0x35){ this.pre=pkt[2]<<8|pkt[3]; return; }
+    if(pkt[0]===0x30){ this.state={0:2,2:4,4:6,6:7,7:0}[this.state]; this.wait=0; return; }
+    const c=checksum(pkt), got=(pkt[4]|pkt[5]<<8|pkt[6]<<16|pkt[7]<<24)>>>0; if(c!==got) throw Error('bad checksum');
     const k=Object.keys(OPCODE).find(k=>OPCODE[k]===pkt[0]),max={p:10,f:12,d:9}[k],min=k==='p'?0:1; this[k]=Math.max(min,Math.min(max,this[k]+(pkt[1]===1?1:-1))); }
-  second(){ if(this.state!==ROASTING) return; this.clock++;
+  second(){ if(this.state===2){ this.ibts+=(this.pre-this.ibts)/8; if(++this.wait>30){ this.state=4; this.drum=this.pre; } } if(this.state!==ROASTING) return; this.clock++;
     const flow=this.k*(this.drum-this.bean); this.drum+=(this.gain*this.p-2.2*(1+.05*this.f)*(this.drum-25)-flow)/1500;
     this.bean+=(flow-(this.bean>100&&this.bean<170?60:0))/this.cb; this.ibts+=(this.bean-this.ibts)/12; }
   frame(){ const v=new DataView(new ArrayBuffer(64)); v.setUint8(0,0xa0); v.setFloat32(4,this.ibts+(Math.random()-.5)*2*this.noise,true); v.setFloat32(16,this.ibts-4,true);
@@ -274,7 +301,7 @@ async function stayAwake(){ try{wake=await navigator.wakeLock.request('screen');
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&(device||sim)) stayAwake();
   // Android may freeze a hidden page at any moment, so never leave Automatic running there
   if(document.hidden) wentHidden(); });
-function wentHidden(){ if(phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster keeps its last power setting: control it by hand.'); draw(); } }
+function wentHidden(){ if(phone&&pilot&&pilot.sending){ pilot.handBack('The app went into the background, so Automatic is off. The roaster may keep heating: control it by hand.'); draw(); } if(phone&&pilot&&pilot.phase&&!pilot.phase.pressed) pilot.phase=null; }
 
 $('connect').onclick=async()=>{
   if(device) return disconnect('Disconnected.');
@@ -330,13 +357,13 @@ async function connectSerial(){
   }catch(e){ setLink(false); try{await port.close();}catch{} $('status').textContent='Found the roaster but could not open the serial route. Replug the cable and try again. ('+e.message+')'; }
 }
 function disconnect(why){ const d=device; device=null; const risky=pilot&&pilot.roasting; pilot&&(pilot.mode='watch',pilot.once=false);
-  $('status').textContent=why; if(risky) alarm(why+' The roaster keeps its last power setting. Control it by hand now.'); if(d) d.close().catch(()=>{}); draw(); }
+  $('status').textContent=why; if(risky) alarm(why+' The roaster may keep heating. Control it by hand now.'); if(d) d.close().catch(()=>{}); draw(); }
 
 $('practice').onclick=()=>{
   if(sim){ clearInterval(sim.timer); sim=null; pilot=null; quiet(); $('status').textContent='Not connected'; return draw(); }
-  begin(); sim=new SimRoaster(); newPilot(p=>sim.receive(p)); const s=sim; let n=0;
-  $('status').textContent='Practice roast, 10× speed. No roaster involved.';
-  sim.timer=setInterval(()=>{ if(++n===20) s.state=ROASTING; s.second(); receive(s.frame()); if(pilot&&pilot.dropped&&!s.drop) s.drop=n; if(s.drop&&n-s.drop>50){ s.state=7; } },100);
+  begin(); sim=new SimRoaster({state:0,ibts:25}); newPilot(p=>sim.receive(p)); const s=sim; let n=0;
+  
+  sim.timer=setInterval(()=>{ n++; if(s.state===4&&(s.charge=(s.charge||0)+1)>150) s.state=ROASTING; s.second(); receive(s.frame()); if(pilot&&pilot.dropped&&!s.drop) s.drop=n; if(s.drop&&n-s.drop>50){ s.state=7; } },100);
   receive(sim.frame());
 };
 setInterval(()=>{ if(pilot&&(device||sim)) pilot.tick(performance.now()); },1000);
@@ -344,8 +371,13 @@ addEventListener('beforeunload',e=>{ if(device&&pilot&&pilot.roasting) e.prevent
 
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{
   if(!pilot) return; const m=b.dataset.mode;
-  if(m==='auto'&&pilot.mode!=='auto'&&device&&!confirm('Automatic will change power, fan and drum by itself. Stay next to the roaster the whole time.\n\nThe app cannot open the door, and if the laptop stops, the roaster keeps its last power setting.\n\nTurn on Automatic?')) return;
+  if(m==='auto'&&pilot.mode!=='auto'&&device&&!confirm('Automatic will change power, fan and drum by itself. Stay next to the roaster the whole time.\n\nThe app cannot open the door, and if the laptop stops, the roaster may keep heating.\n\nTurn on Automatic?')) return;
   const no=pilot.setMode(m); if(no) alarm(no); else log('Mode: '+b.textContent); draw(); });
+function ask(from,text,yes,go){ const d=$('ask'); d.from=from; $('asktext').textContent=text; $('askyes').textContent=yes; $('askyes').onclick=()=>{ d.close(); const no=go(); if(no) alarm(no); draw(); }; d.showModal(); }
+$('askno').onclick=()=>$('ask').close();
+$('preheat').onclick=()=>{ const c=plan.pre; if(!c) return alarm('Enter a preheat temperature in the roast plan first, then save the plan.');
+  ask(0,`Heat the roaster to ${c} °C now?\n\nUsual range: 200–240 for 350 g, 230–275 for 500 g, 275–310 for 750 g and up.\n\nOnly continue if you are standing at the roaster, the drum is empty, the smoke outlet is clear and this app’s numbers match the roaster’s display.\n\nOnce it starts, check that the display says ${c} °C. There is no single cancel button: to stop, use the roaster’s own panel.`,'Start preheating',()=>pilot.stage(0,c)); };
+$('start').onclick=()=>ask(4,'Normally the roaster notices the beans and starts by itself.\n\nOnly press this if all the beans are in, the chute plug is back, and the roaster has not started about 10 seconds later.','Beans are in, start',()=>pilot.stage(4));
 $('heatoff').onclick=()=>{ pilot.heatOff(); log('Heat off pressed.'); draw(); };
 $('crack').onclick=()=>{ pilot.markCrack(); draw(); };
 $('apply').onclick=()=>{ pilot.apply(); draw(); };
@@ -355,12 +387,14 @@ function draw(){
   const n=pilot&&pilot.now,ror=pilot&&pilot.roasting?pilot.ror():null,set=(id,v)=>$('r-'+id).textContent=v;
   set('t',n&&pilot.curve.length?fmt(pilot.roasting?pilot.t:pilot.curve[pilot.curve.length-1].t):'–'); set('bean',n?n.bean.toFixed(1)+'°':'–'); set('probe',n?n.probe.toFixed(1)+'°':'–');
   set('ror',ror===null?'–':ror.toFixed(1)+'°'); set('p',n?'P'+n.p:'–'); set('dev',pilot&&pilot.roasting&&pilot.crackAt!==null?fmt(pilot.t-pilot.crackAt):'–'); set('f',n?'F'+n.f:'–'); set('d',n?'D'+n.d:'–');
-  if(device&&n) $('status').textContent='Connected: '+(STATES[n.state]||'state '+n.state);
+  if((device||sim)&&n) $('status').textContent=(sim?'Practice, 10× speed: ':'Connected: ')+(STATES[n.state]||'state '+n.state);
+  $('preheat').hidden=!(n&&n.state===0); $('start').hidden=!(n&&n.state===4); $('preheat').disabled=$('start').disabled=!!(pilot&&pilot.phase);
+  if($('ask').open&&(!n||n.state!==$('ask').from)) $('ask').close();
   $('connect').textContent=device?'Disconnect':'Connect roaster'; $('connect').disabled=!!sim; $('practice').textContent=sim?'Stop practice':'Practice roast'; $('practice').disabled=!!device;
   const mode=pilot?pilot.mode:'watch';
   document.querySelectorAll('[data-mode]').forEach(b=>{b.classList.toggle('on',b.dataset.mode===mode); b.setAttribute('aria-pressed',b.dataset.mode===mode); b.disabled=!pilot;});
-  $('crack').disabled=!(pilot&&pilot.roasting&&pilot.crackAt===null); $('heatoff').disabled=!n; const s=pilot&&pilot.suggestion; $('apply').hidden=!s; if(s) $('apply').textContent=`Apply P${s.p} F${s.f}`;
-  $('hint').textContent={watch:'Only records. You run the roast on the roaster’s own panel; nothing is sent to it.',
+  $('crack').disabled=!(pilot&&pilot.roasting&&pilot.crackAt===null); $('heatoff').disabled=!(pilot&&pilot.roasting); const s=pilot&&pilot.suggestion; $('apply').hidden=!s; if(s) $('apply').textContent=`Apply P${s.p} F${s.f}`;
+  $('hint').textContent={watch:'Only records. Nothing is sent to the roaster unless you press Preheat, Start roast or Heat off.',
     suggest:s?`Suggestion: power ${s.p}, fan ${s.f}. Press Apply, or ignore it.`:'Shows a change when the roast drifts from the plan. Nothing is sent until you press Apply.',
     auto:'Follows the plan by changing power, fan and drum. Change anything on the roaster’s panel to take over.'+(phone?' Keep this app on screen: switching away turns Automatic off.':'')}[mode];
   const done=pilot&&pilot.curve.length>60; $('save').disabled=!done; $('useplan').disabled=!done||pilot.roasting;
@@ -385,13 +419,13 @@ function chart(){
 addEventListener('resize',chart);
 
 // ---- plan editor
-const FIELDS=[['p','Start power'],['f','Start fan'],['d','Drum'],['pmax','Highest power'],['drop','Drop at °C'],['dev','Secs after crack*']];
+const FIELDS=[['p','Start power'],['f','Start fan'],['d','Drum'],['pmax','Highest power'],['drop','Drop at °C'],['dev','Secs after crack*'],['pre','Preheat °C*']];
 function rowEl(r){ const tr=document.createElement('tr'); for(const [k,v,l] of [['t',r?fmt(r.t):'','Time'],['temp',r?r.temp:'','Bean temperature'],['p',r&&r.p!==undefined?r.p:'','Power, optional'],['f',r?r.f:'','Fan']]){const i=document.createElement('input'); i.dataset.k=k; i.value=v; i.setAttribute('aria-label',l); tr.append(Object.assign(document.createElement('td')));tr.lastChild.append(i);} const b=document.createElement('button'); b.textContent='Remove'; b.onclick=()=>tr.remove(); const td=document.createElement('td'); td.append(b); tr.append(td); return tr; }
 function showPlan(){ $('planfields').replaceChildren(...FIELDS.map(([k,l])=>{const e=document.createElement('label'); e.textContent=l; const i=document.createElement('input'); i.id='f-'+k; i.inputMode='numeric'; i.value=plan[k]??''; e.append(i); return e;})); $('rows').replaceChildren(...plan.rows.map(rowEl)); chart(); }
 const num=s=>s.trim()===''?NaN:Number(s.replace(',','.')), secs=s=>{const m=/^(\d+):([0-5]\d)$/.exec(s.trim()); return m?m[1]*60+ +m[2]:NaN;};
 function setPlan(p){ plan=p; if(pilot) pilot.plan=p; try{localStorage.setItem('plan',JSON.stringify(p));}catch{} showPlan(); }
 $('addrow').onclick=()=>$('rows').append(rowEl(null));
-$('saveplan').onclick=()=>{ const p={rows:[...$('rows').children].map(tr=>{const v=k=>tr.querySelector(`[data-k=${k}]`).value; return {t:secs(v('t')),temp:num(v('temp')),p:v('p').trim()?num(v('p')):undefined,f:num(v('f'))};})}; for(const [k] of FIELDS) p[k]=num($('f-'+k).value); if(!$('f-dev').value.trim()) delete p.dev;
+$('saveplan').onclick=()=>{ const p={rows:[...$('rows').children].map(tr=>{const v=k=>tr.querySelector(`[data-k=${k}]`).value; return {t:secs(v('t')),temp:num(v('temp')),p:v('p').trim()?num(v('p')):undefined,f:num(v('f'))};})}; for(const [k] of FIELDS) p[k]=num($('f-'+k).value); for(const k of ['dev','pre']) if(!$('f-'+k).value.trim()) delete p[k];
   const bad=planProblem(p); $('planmsg').textContent=bad||(p.f>5||p.rows.some(q=>q.f>5)?'Saved. Careful: fan 6 or higher can cool the drum sharply.':'Saved.'); if(!bad) setPlan(p); };
 $('useplan').onclick=()=>{ const p=planFromCurve(pilot.curve.filter(q=>q.t<=pilot.heatCutAt),plan,pilot.crackAt); $('planmsg').textContent=p?'This roast is now the plan.':'This roast was too short or uneven to use as a plan.'; if(p) setPlan(p); $('planmsg').scrollIntoView({block:'center'}); };
 $('save').onclick=()=>{ const csv='seconds,bean_c,probe_c,power,fan,drum\n'+pilot.curve.map(q=>[q.t,q.bean.toFixed(1),q.probe.toFixed(1),q.p,q.f,q.d].join()).join('\n'); const name='roast-'+new Date().toISOString().slice(0,16).replace(/[T:]/g,'-')+'.csv'; if(window.AndroidUsb) return AndroidUsb.saveCsv(name,csv); const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'})); a.download=name; a.click(); URL.revokeObjectURL(a.href); };
